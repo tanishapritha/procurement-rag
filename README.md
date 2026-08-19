@@ -2,7 +2,9 @@
 
 A Python project for building procurement document intelligence capabilities.
 
-**Current stage:** Day 2 — ingestion (foundation setup complete; pipeline not yet implemented)
+## Architecture
+
+![System Architecture](architecture.png)
 
 ## Setup
 

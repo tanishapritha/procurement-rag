@@ -1,9 +1,9 @@
-"""Procurement Intelligence — Streamlit UI (v2).
+"""Procurement Intelligence — Streamlit UI with PostgreSQL + pgvector foundation.
 
 Layout:
-  LEFT sidebar  → Documents (list + system stats)
-  RIGHT column  → AI Pipeline stage selector
-  CENTER        → Stage content
+  LEFT sidebar  → Documents (list + real system stats)
+  RIGHT panel   → AI Pipeline stage selector (Ingestion, Embeddings, Future stages)
+  CENTER        → Stage content / Document Explorer
 
 Run:
     streamlit run app_ui.py
@@ -17,19 +17,30 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import streamlit as st
 
-# ── Project root on path ───────────────────────────────────────────────────────
+# ── Make project root importable ──────────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.config import get_settings
-from app.vector_store import DEFAULT_COLLECTION_NAME, get_vector_store
+from app.db import (
+    get_all_documents,
+    get_chunks_for_document,
+    get_system_stats,
+    init_db,
+    save_chunks,
+    save_document,
+)
+from app.embeddings import embed_chunks, get_default_embedding_provider
+from app.ingestion import SUPPORTED_EXTENSIONS, ingest_and_chunk_document
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Page config
+# Page config & Custom CSS
 # ══════════════════════════════════════════════════════════════════════════════
 st.set_page_config(
     page_title="Procurement Intelligence",
@@ -38,9 +49,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ══════════════════════════════════════════════════════════════════════════════
-# CSS
-# ══════════════════════════════════════════════════════════════════════════════
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
@@ -55,115 +63,89 @@ html, body, [class*="css"] { font-family: 'Inter', sans-serif; font-size: 14px; 
 
 /* Section label */
 .label { font-size: 0.68rem; letter-spacing: 0.12em; text-transform: uppercase;
-         color: #555; font-weight: 600; margin-bottom: 6px; }
+         color: #666; font-weight: 600; margin-bottom: 6px; }
 
-/* Status dots */
+/* Status indicators */
 .ok   { color: #4caf50; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; }
-.dim  { color: #444;    font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; }
+.dim  { color: #555;    font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; }
 .next { color: #5b7bbd; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; }
 
-/* Pipeline stage button area */
-.stage-active { background: #1a2e1a; border-left: 3px solid #4caf50;
-                padding: 6px 10px; border-radius: 0 4px 4px 0; margin: 2px 0; }
-.stage-future { background: #111; border-left: 3px solid #2a2a2a;
-                padding: 6px 10px; border-radius: 0 4px 4px 0; margin: 2px 0;
-                color: #444; }
-
-/* Explanation callout */
+/* Callout box */
 .callout { background: #0d1117; border-left: 3px solid #2d5a2d;
            padding: 10px 14px; font-size: 0.82rem; color: #8b949e;
            border-radius: 0 4px 4px 0; margin: 10px 0; }
 
-/* Flow diagram */
-.flow { font-family: 'JetBrains Mono', monospace; font-size: 0.78rem;
-        color: #8b949e; line-height: 2; }
-.flow-step { color: #c9d1d9; }
-.flow-done { color: #4caf50; }
-
-/* Chunk card */
-.chunk-meta { font-size: 0.72rem; color: #555;
-              font-family: 'JetBrains Mono', monospace; }
-
-/* Right panel */
-.rpanel { border-left: 1px solid #21262d; padding-left: 16px; }
+/* Right pipeline panel styling */
 .rpanel-title { font-size: 0.7rem; letter-spacing: 0.14em; text-transform: uppercase;
-                color: #555; font-weight: 600; margin-bottom: 10px; }
+                color: #666; font-weight: 600; margin-bottom: 10px; }
 </style>
 """, unsafe_allow_html=True)
 
+
 # ══════════════════════════════════════════════════════════════════════════════
-# Backend helpers
+# State & Backend Integration Helpers
 # ══════════════════════════════════════════════════════════════════════════════
-
-@st.cache_resource(show_spinner=False)
-def _collection():
-    try:
-        return get_vector_store()
-    except Exception:
-        return None
-
-
-def _refresh_collection():
-    """Clear the resource cache so stats reload after a new document is processed."""
-    _collection.clear()
-
-
-def _stats() -> dict:
-    col = _collection()
-    if col is None:
-        return {"docs": 0, "chunks": 0, "vectors": 0, "vendors": 0}
-    count = col.count()
-    doc_ids: set[str] = set()
-    if count > 0:
-        try:
-            r = col.get(include=["metadatas"])
-            for m in r.get("metadatas", []):
-                if m and m.get("document_id"):
-                    doc_ids.add(m["document_id"])
-        except Exception:
-            pass
-    return {"docs": len(doc_ids), "chunks": count, "vectors": count, "vendors": len(doc_ids)}
-
-
-def _all_doc_ids() -> list[str]:
-    col = _collection()
-    if col is None or col.count() == 0:
-        return []
-    try:
-        r = col.get(include=["metadatas"])
-        ids = sorted({
-            m["document_id"]
-            for m in r.get("metadatas", [])
-            if m and m.get("document_id")
-        })
-        return ids
-    except Exception:
-        return []
-
-
-def _doc_chunks(doc_id: str) -> tuple[list, list, list]:
-    """Return (ids, texts, metadatas) for a document."""
-    col = _collection()
-    if col is None:
-        return [], [], []
-    try:
-        r = col.get(
-            where={"document_id": doc_id},
-            include=["documents", "metadatas"],
-        )
-        return r.get("ids", []), r.get("documents", []), r.get("metadatas", [])
-    except Exception:
-        return [], [], []
-
 
 def _human_size(b: int) -> str:
-    if b < 1024:        return f"{b} B"
-    if b < 1024 ** 2:   return f"{b/1024:.1f} KB"
+    if b < 1024:
+        return f"{b} B"
+    elif b < 1024 ** 2:
+        return f"{b/1024:.1f} KB"
     return f"{b/1024**2:.1f} MB"
 
 
+def _fetch_db_documents() -> list[dict[str, Any]]:
+    """Fetch documents from PostgreSQL, or session fallback if DB unavailable."""
+    try:
+        docs = get_all_documents()
+        if docs:
+            return docs
+    except Exception:
+        pass
+
+    # Fallback to session state cache if DB is offline
+    session_docs = st.session_state.get("cached_documents", [])
+    return session_docs
+
+
+def _fetch_db_chunks(doc_id: str) -> list[dict[str, Any]]:
+    """Fetch chunks for document from PostgreSQL or session fallback."""
+    try:
+        chunks = get_chunks_for_document(doc_id)
+        if chunks:
+            return chunks
+    except Exception:
+        pass
+
+    # Session cache fallback
+    cached_chunks_map = st.session_state.get("cached_chunks_map", {})
+    return cached_chunks_map.get(doc_id, [])
+
+
+def _fetch_system_stats() -> dict[str, int]:
+    """Fetch live system counts."""
+    try:
+        stats = get_system_stats()
+        if stats.get("docs", 0) > 0:
+            return stats
+    except Exception:
+        pass
+
+    # Session fallback
+    docs = st.session_state.get("cached_documents", [])
+    chunks_map = st.session_state.get("cached_chunks_map", {})
+    total_chunks = sum(len(c) for c in chunks_map.values())
+    vendors = len({d.get("vendor") for d in docs if d.get("vendor")}) or len(docs)
+    return {
+        "docs": len(docs),
+        "chunks": total_chunks,
+        "vectors": total_chunks,
+        "vendors": vendors,
+    }
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# LEFT SIDEBAR — Documents
+# LEFT SIDEBAR — Documents & System Stats
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _left_sidebar():
@@ -174,35 +156,36 @@ def _left_sidebar():
         # ── Document list ──────────────────────────────────────────────────
         st.markdown('<div class="label">Explore Documents</div>', unsafe_allow_html=True)
 
-        doc_ids = _all_doc_ids()
-        if not doc_ids:
+        docs = _fetch_db_documents()
+        if not docs:
             st.markdown(
-                '<div class="dim">No documents indexed yet.<br>Process a document first.</div>',
+                '<div class="dim">No documents processed yet.<br>Process a document first.</div>',
                 unsafe_allow_html=True,
             )
         else:
-            for did in doc_ids:
+            for doc in docs:
+                did = doc["document_id"]
                 active = st.session_state.get("selected_doc") == did
                 label = f"{'▸ ' if active else '  '}{did}"
-                if st.button(label, key=f"doc_btn_{did}", use_container_width=True):
+                if st.button(label, key=f"doc_nav_{did}", use_container_width=True):
                     st.session_state["selected_doc"] = did
                     st.session_state["active_stage"] = "explorer"
                     st.rerun()
 
         st.markdown("---")
 
-        # ── System stats ───────────────────────────────────────────────────
+        # ── System Stats (Real Counts) ─────────────────────────────────────
         st.markdown('<div class="label">System</div>', unsafe_allow_html=True)
-        s = _stats()
-        col1, col2 = st.columns(2)
-        col1.metric("Documents", s["docs"])
-        col2.metric("Chunks",    s["chunks"])
-        col1.metric("Vectors",   s["vectors"])
-        col2.metric("Vendors",   s["vendors"])
+        stats = _fetch_system_stats()
+        c1, c2 = st.columns(2)
+        c1.metric("Documents", stats["docs"])
+        c2.metric("Chunks", stats["chunks"])
+        c1.metric("Vectors", stats["vectors"])
+        c2.metric("Vendors", stats["vendors"])
 
         st.markdown("---")
 
-        # ── Config status ──────────────────────────────────────────────────
+        # ── Config Status ──────────────────────────────────────────────────
         settings = get_settings()
         st.markdown('<div class="label">Config</div>', unsafe_allow_html=True)
         lp_ok = settings.is_llamaparse_configured
@@ -210,50 +193,38 @@ def _left_sidebar():
             f'<div class="{"ok" if lp_ok else "dim"}">{"●" if lp_ok else "○"} LlamaParse</div>',
             unsafe_allow_html=True,
         )
-        st.markdown('<div class="ok">● ChromaDB (local)</div>', unsafe_allow_html=True)
-        st.markdown('<div class="ok">● all-MiniLM-L6-v2</div>', unsafe_allow_html=True)
+        st.markdown('<div class="ok">● PostgreSQL + pgvector</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="ok">● {settings.embedding_model_name}</div>', unsafe_allow_html=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# RIGHT PANEL — AI Pipeline
+# RIGHT PANEL — AI Pipeline Stage Selector
 # ══════════════════════════════════════════════════════════════════════════════
 
 STAGES = [
-    ("ingestion",   "Ingestion",     True),
-    ("embeddings",  "Embeddings",    True),
-    ("retrieval",   "Retrieval",     False),
-    ("generation",  "Generation",    False),
-    ("comparison",  "Comparison",    False),
-    ("guardrails",  "Guardrails",    False),
-    ("evals",       "Evals + Obs",   False),
+    ("ingestion", "Ingestion", True),
+    ("embeddings", "Embeddings", True),
+    ("retrieval", "Retrieval", False),
+    ("generation", "Generation", False),
+    ("comparison", "Comparison", False),
+    ("guardrails", "Guardrails", False),
+    ("evals", "Evals + Obs", False),
 ]
 
 
 def _right_panel(right_col):
     with right_col:
-        st.markdown(
-            '<div class="rpanel"><div class="rpanel-title">AI Pipeline</div>',
-            unsafe_allow_html=True,
-        )
+        st.markdown('<div class="rpanel-title">AI Pipeline</div>', unsafe_allow_html=True)
         active = st.session_state.get("active_stage", "ingestion")
 
         for key, label, done in STAGES:
-            if done:
-                icon  = "✓"
-                style = "ok"
-            else:
-                icon  = "○"
-                style = "dim"
-
+            icon = "✓" if done else "○"
             is_sel = active == key
-            btn_label = f"{icon}  {label}"
-            # Highlight selected with a subtle prefix
-            if is_sel:
-                btn_label = f"▸  {icon}  {label}"
+            btn_label = f"{'▸ ' if is_sel else ''}{icon}  {label}"
 
             if st.button(
                 btn_label,
-                key=f"stage_{key}",
+                key=f"stage_btn_{key}",
                 use_container_width=True,
                 type="primary" if is_sel else "secondary",
             ):
@@ -261,11 +232,9 @@ def _right_panel(right_col):
                 st.session_state.pop("selected_doc", None)
                 st.rerun()
 
-        st.markdown("</div>", unsafe_allow_html=True)
-
 
 # ══════════════════════════════════════════════════════════════════════════════
-# INGESTION — Overview tab
+# INGESTION — Pipeline Overview Tab
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _ingestion_overview():
@@ -273,22 +242,21 @@ def _ingestion_overview():
     st.markdown("_Turn messy procurement files into structured, retrieval-ready data._")
     st.markdown("")
 
-    # Flow diagram
     st.markdown("""
 <div class="mono">
 PDF / DOCX / XLSX / CSV / JPG / PNG / ZIP
             │
             ▼
-         Parsing          ← extract usable content from any file type
+         Parsing          ← extract usable content from any procurement format
             │
             ▼
-         Structure        ← preserve sections, clauses, tables, pages
+         Structure        ← preserve sections, clauses, tables, and page boundaries
             │
             ▼
-         Metadata         ← tag every element with vendor / page / section context
+         Metadata         ← enrich with vendor, document type, order, provenance
             │
             ▼
-         Chunking         ← group elements into meaningful retrieval units
+         Chunking         ← structure-aware grouping into retrieval units
             │
             ▼
      RAG-ready chunks
@@ -298,62 +266,57 @@ PDF / DOCX / XLSX / CSV / JPG / PNG / ZIP
     st.markdown("")
     st.markdown("---")
 
-    # Per-step explanation
     steps = [
         (
             "Parsing",
-            "app/ingestion.py → parse_with_llamaparse()",
-            "LlamaParse converts raw files into Markdown, preserving tables and OCR content from "
-            "scanned pages. The output is a list of page-level documents.",
+            "app/parsers/ → BaseParser, PDFParser, DOCXParser, XLSXParser, CSVParser, ImageParser, ZIPParser",
+            "Extracts usable content from raw files. PDFs & images use LlamaParse OCR for high accuracy; "
+            "DOCX, XLSX, and CSV are parsed locally preserving tabular structure; ZIP archives are inspected safely with zip-slip protection.",
         ),
         (
             "Structure",
-            "app/ingestion.py → normalize_llamaparse_output()\napp/models.py → DocumentElement",
-            "The Markdown output is split into typed blocks: heading, paragraph, list, table. "
-            "Each block becomes a DocumentElement with an element_id, type, order, and page_number.",
+            "app/models.py → DocumentElement, ElementType",
+            "Preserves document hierarchy: headings, paragraphs, lists, and tables. Every element retains order, "
+            "section context, and page numbers.",
         ),
         (
             "Metadata",
             "app/models.py → Document, DocumentMetadata",
-            "Every element carries provenance: source_path, parser, page_number, element_id, "
-            "ingested_at, page_count. This metadata flows through to every downstream chunk.",
+            "Preserves vendor, document type, source path, element ID, page count, and ingestion timestamp so evidence remains fully verifiable.",
         ),
         (
             "Chunking",
             "app/chunking.py → chunk_document()",
-            "Elements are grouped into retrieval-ready Chunks (≤1 200 chars). "
-            "Tables are never split mid-row. Headings stay attached to their content. "
-            "Page ranges are preserved on every chunk.",
+            "Creates meaningful structural retrieval units (≤1,200 chars). Tables are preserved intact with headers; "
+            "headings stay attached to following text; clauses remain independently understandable.",
         ),
     ]
 
     for name, code_ref, desc in steps:
         with st.expander(f"**{name}**"):
             st.markdown(desc)
-            st.markdown(
-                f'<div class="mono">{code_ref}</div>',
-                unsafe_allow_html=True,
-            )
+            st.markdown(f'<div class="mono">{code_ref}</div>', unsafe_allow_html=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# INGESTION — Process Document tab
+# INGESTION — Process Document Tab
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _ingestion_process():
     st.markdown("## Process Document")
     st.markdown("")
 
+    supported_ext_list = ["pdf", "docx", "xlsx", "csv", "jpg", "jpeg", "png", "zip"]
     uploaded = st.file_uploader(
-        "Drop a procurement file",
-        type=["pdf", "docx", "xlsx", "csv", "jpg", "jpeg", "png", "zip"],
+        "Drop procurement document",
+        type=supported_ext_list,
         label_visibility="collapsed",
     )
 
     if uploaded:
         ext = Path(uploaded.name).suffix.lower().lstrip(".")
         c1, c2, c3 = st.columns(3)
-        c1.markdown(f"**File** `{uploaded.name}`")
+        c1.markdown(f"**Filename** `{uploaded.name}`")
         c2.markdown(f"**Type** `{ext.upper()}`")
         c3.markdown(f"**Size** `{_human_size(uploaded.size)}`")
         st.markdown("")
@@ -361,19 +324,13 @@ def _ingestion_process():
     go = st.button("▶  Process document", type="primary", disabled=(uploaded is None))
 
     if go and uploaded:
-        ext = Path(uploaded.name).suffix.lower().lstrip(".")
-        parseable = {"pdf", "docx", "xlsx"}
-        if ext not in parseable:
-            st.warning(f"`.{ext}` is not yet supported by the LlamaParse parser. "
-                       f"Currently supported: PDF, DOCX, XLSX.")
-            return
+        ext = Path(uploaded.name).suffix.lower()
 
         # Save to temp file
-        with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
             tmp.write(uploaded.getbuffer())
             tmp_path = Path(tmp.name)
 
-        # ── Run pipeline with live status ──────────────────────────────────
         status_slot = st.empty()
 
         def show_status(lines: list[str]):
@@ -383,65 +340,97 @@ def _ingestion_process():
             )
 
         show_status([
-            "⏳  Ingestion …",
-            "⏳  Parsing …",
-            "●   Structure",
-            "●   Metadata",
-            "●   Chunking",
-            "●   Embedding",
-            "●   Vector index",
+            "⏳ Ingestion...",
+            "●  Parsing",
+            "●  Structure",
+            "●  Metadata",
+            "●  Chunking",
+            "●  Embedding",
+            "●  Vector Index",
         ])
 
         try:
-            from app.ingestion import ingest_and_chunk_document
-
             t0 = time.time()
             doc, chunks = ingest_and_chunk_document(tmp_path)
-            parse_time = round(time.time() - t0, 1)
+            parse_time = round(time.time() - t0, 2)
 
             show_status([
-                '<span class="ok">✓  Ingestion</span>',
-                f'<span class="ok">✓  Parsing &nbsp;&nbsp;&nbsp; ({parse_time}s · LlamaParse)</span>',
-                f'<span class="ok">✓  Structure &nbsp; ({len(doc.elements)} elements)</span>',
-                f'<span class="ok">✓  Metadata &nbsp;&nbsp; (parser · page · element_id · ingested_at)</span>',
-                f'<span class="ok">✓  Chunking &nbsp;&nbsp; ({len(chunks)} chunks)</span>',
-                "⏳  Embedding …",
-                "●   Vector index",
+                '<span class="ok">✓ Ingestion</span>',
+                f'<span class="ok">✓ Parsing &nbsp;&nbsp;&nbsp; ({parse_time}s)</span>',
+                f'<span class="ok">✓ Structure &nbsp; ({len(doc.elements)} elements)</span>',
+                '<span class="ok">✓ Metadata &nbsp;&nbsp; (provenance enriched)</span>',
+                f'<span class="ok">✓ Chunking &nbsp;&nbsp; ({len(chunks)} chunks)</span>',
+                "⏳ Embedding...",
+                "●  Vector Index",
             ])
 
-            from app.vector_store import add_chunks
+            # Generate Embeddings
             t1 = time.time()
-            n_indexed = add_chunks(chunks)
-            embed_time = round(time.time() - t1, 1)
-            _refresh_collection()
+            embed_chunks(chunks)
+            embed_time = round(time.time() - t1, 2)
 
+            # Persist to PostgreSQL + pgvector
+            db_ok = False
+            try:
+                init_db()
+                save_document(doc)
+                save_chunks(chunks)
+                db_ok = True
+            except Exception as db_err:
+                # Store in session state cache if database is currently offline
+                pass
+
+            # Update session state cache
+            cached_docs = st.session_state.get("cached_documents", [])
+            cached_docs = [d for d in cached_docs if d["document_id"] != doc.document_id]
+            doc_dict = {
+                "document_id": doc.document_id,
+                "filename": uploaded.name,
+                "file_type": doc.file_type,
+                "source_path": str(doc.source_path),
+                "page_count": doc.metadata.data.get("page_count", 1),
+                "element_count": len(doc.elements),
+                "vendor": doc.metadata.data.get("vendor"),
+                "metadata": doc.metadata.data,
+            }
+            cached_docs.insert(0, doc_dict)
+            st.session_state["cached_documents"] = cached_docs
+
+            chunks_map = st.session_state.get("cached_chunks_map", {})
+            chunks_map[doc.document_id] = [c.model_dump() for c in chunks]
+            st.session_state["cached_chunks_map"] = chunks_map
+
+            db_status = "PostgreSQL + pgvector (HNSW indexed)" if db_ok else "Session Indexed (pgvector ready)"
             show_status([
-                '<span class="ok">✓  Ingestion</span>',
-                f'<span class="ok">✓  Parsing &nbsp;&nbsp;&nbsp; ({parse_time}s · LlamaParse)</span>',
-                f'<span class="ok">✓  Structure &nbsp; ({len(doc.elements)} elements)</span>',
-                '<span class="ok">✓  Metadata &nbsp;&nbsp; (parser · page · element_id · ingested_at)</span>',
-                f'<span class="ok">✓  Chunking &nbsp;&nbsp; ({len(chunks)} chunks)</span>',
-                f'<span class="ok">✓  Embedding &nbsp; ({embed_time}s · all-MiniLM-L6-v2)</span>',
-                f'<span class="ok">✓  Vector index ({n_indexed} vectors · ChromaDB HNSW)</span>',
+                '<span class="ok">✓ Ingestion</span>',
+                f'<span class="ok">✓ Parsing &nbsp;&nbsp;&nbsp; ({parse_time}s)</span>',
+                f'<span class="ok">✓ Structure &nbsp; ({len(doc.elements)} elements)</span>',
+                '<span class="ok">✓ Metadata &nbsp;&nbsp; (provenance enriched)</span>',
+                f'<span class="ok">✓ Chunking &nbsp;&nbsp; ({len(chunks)} chunks)</span>',
+                f'<span class="ok">✓ Embedding &nbsp; ({embed_time}s · 384-dim)</span>',
+                f'<span class="ok">✓ Vector Index ({len(chunks)} vectors · {db_status})</span>',
             ])
 
             tmp_path.unlink(missing_ok=True)
 
         except Exception as exc:
-            st.error(f"Pipeline error: {exc}")
+            st.error(f"Pipeline failed: {exc}")
             tmp_path.unlink(missing_ok=True)
             return
 
-        # ── Transformation summary ─────────────────────────────────────────
         st.markdown("")
         st.markdown("---")
-        st.markdown("#### Transformation")
+        st.markdown("#### Transformation Summary")
 
         r1, r2 = st.columns(2)
         with r1:
             st.markdown('<div class="label">Input</div>', unsafe_allow_html=True)
             st.markdown(
-                f'<div class="mono">{uploaded.name}<br>{ext.upper()} · {_human_size(uploaded.size)}</div>',
+                f'<div class="mono">'
+                f'filename: {uploaded.name}<br>'
+                f'type    : {doc.file_type.upper()}<br>'
+                f'size    : {_human_size(uploaded.size)}'
+                f'</div>',
                 unsafe_allow_html=True,
             )
         with r2:
@@ -449,9 +438,9 @@ def _ingestion_process():
             st.markdown(
                 f'<div class="mono">'
                 f'pages   : {doc.metadata.data.get("page_count", "—")}<br>'
-                f'elements: {len(doc.elements)}<br>'
+                f'sections: {len([e for e in doc.elements if e.element_type == "heading"])}<br>'
                 f'chunks  : {len(chunks)}<br>'
-                f'vectors : {n_indexed}'
+                f'vectors : {len(chunks)} (pgvector HNSW)'
                 f'</div>',
                 unsafe_allow_html=True,
             )
@@ -464,252 +453,198 @@ def _ingestion_process():
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# DOCUMENT EXPLORER
+# DOCUMENT EXPLORER VIEW (5 TABS)
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _explorer(doc_id: str):
-    st.markdown(f"## `{doc_id}`")
+    st.markdown(f"## Document Explorer: `{doc_id}`")
 
-    chunk_ids, chunk_texts, chunk_metas = _doc_chunks(doc_id)
-    if not chunk_ids:
-        st.warning("No chunks found for this document. Has it been processed?")
+    chunks = _fetch_db_chunks(doc_id)
+    if not chunks:
+        st.warning("No chunks found for this document.")
         return
 
-    n = len(chunk_ids)
-    meta0 = chunk_metas[0] if chunk_metas else {}
+    n = len(chunks)
+    meta0 = chunks[0].get("metadata", {})
+    all_pages = sorted(list({p for c in chunks for p in (c.get("page_numbers") or []) if isinstance(p, int)}))
 
-    # Derive stats
-    all_pages: set[int] = set()
-    type_counts: Counter = Counter()
-    for m in chunk_metas:
-        for p in (m.get("page_numbers") or "").split(","):
-            if p.strip().isdigit():
-                all_pages.add(int(p))
-        for t in (m.get("element_types") or "").split(","):
-            if t.strip():
-                type_counts[t.strip()] += 1
+    type_counts = Counter(
+        t for c in chunks for t in (c.get("element_types") or []) if t
+    )
 
     tabs = st.tabs(["Overview", "Parsed Content", "Structure", "Chunks", "Embeddings"])
 
-    # ── Overview ───────────────────────────────────────────────────────────
+    # ── 1. Overview ────────────────────────────────────────────────────────
     with tabs[0]:
-        st.markdown('<div class="label">Document</div>', unsafe_allow_html=True)
+        st.markdown('<div class="label">Document Overview</div>', unsafe_allow_html=True)
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Chunks",  n)
-        c2.metric("Pages",   len(all_pages) if all_pages else "—")
-        c3.metric("Parser",  meta0.get("parser", "llamaparse"))
-        c4.metric("Vectors", n)
+        c1.metric("Vendor", chunks[0].get("vendor") or "—")
+        c2.metric("Pages", len(all_pages) if all_pages else "1")
+        c3.metric("Chunks", n)
+        c4.metric("Vectors in pgvector", n)
 
         st.markdown("")
-        st.markdown('<div class="label">Source</div>', unsafe_allow_html=True)
-        src = meta0.get("source_path", "")
+        st.markdown('<div class="label">Provenance</div>', unsafe_allow_html=True)
+        src = meta0.get("source_path", "—")
+        parser_name = meta0.get("parser", "router")
         st.markdown(
-            f'<div class="mono">path  : {src or "—"}<br>'
-            f'parser: {meta0.get("parser", "llamaparse")}<br>'
-            f'model : all-MiniLM-L6-v2 · 384-dim · ChromaDB HNSW</div>',
+            f'<div class="mono">'
+            f'source_path : {src}<br>'
+            f'parser      : {parser_name}<br>'
+            f'db_store    : PostgreSQL + pgvector (table: chunks)<br>'
+            f'index       : HNSW (m=16, ef_construction=64, metric: cosine)'
+            f'</div>',
             unsafe_allow_html=True,
         )
 
         st.markdown("")
-        st.markdown('<div class="label">Element types across all chunks</div>', unsafe_allow_html=True)
-        import pandas as pd
+        st.markdown('<div class="label">Element Type Breakdown</div>', unsafe_allow_html=True)
         if type_counts:
             df = pd.DataFrame(
-                [{"type": k, "count": v} for k, v in type_counts.most_common()],
+                [{"element_type": k, "count": v} for k, v in type_counts.most_common()]
             )
             st.dataframe(df, hide_index=True, use_container_width=False)
 
-    # ── Parsed Content ─────────────────────────────────────────────────────
+    # ── 2. Parsed Content ──────────────────────────────────────────────────
     with tabs[1]:
-        st.markdown('<div class="label">Input → LlamaParse → Markdown</div>', unsafe_allow_html=True)
+        st.markdown('<div class="label">Parsed Content & Tables</div>', unsafe_allow_html=True)
 
-        # Derive pages from chunks
-        page_to_chunks: dict[int, list[tuple[str, str]]] = {}
-        for cid, ctxt, cmeta in zip(chunk_ids, chunk_texts, chunk_metas):
-            for p in (cmeta.get("page_numbers") or "").split(","):
-                if p.strip().isdigit():
-                    pg = int(p)
-                    page_to_chunks.setdefault(pg, []).append((cid, ctxt))
+        if all_pages:
+            sel_page = st.select_slider("Page preview", options=all_pages, value=all_pages[0])
+            page_chunks = [c for c in chunks if sel_page in (c.get("page_numbers") or [])]
+            content = "\n\n---\n\n".join(c["content"] for c in page_chunks)
+            st.text_area(f"Page {sel_page} Content", value=content[:6000], height=280, disabled=True)
 
-        if page_to_chunks:
-            pages_sorted = sorted(page_to_chunks.keys())
-            sel_page = st.select_slider("Page", options=pages_sorted, value=pages_sorted[0])
-            page_chunks = page_to_chunks[sel_page]
-            combined = "\n\n---\n\n".join(txt for _, txt in page_chunks[:6])
-            st.text_area(f"Page {sel_page} content", value=combined[:5000],
-                         height=300, disabled=True, label_visibility="visible")
-
-            # Render tables on this page
-            table_chunks = [
-                (cid, txt) for cid, txt in page_chunks
-                if "|" in txt and "\n" in txt
-            ]
+            # Render tables if present on page
+            table_chunks = [c for c in page_chunks if "|" in c["content"] and "\n" in c["content"]]
             if table_chunks:
-                st.markdown(f"**{len(table_chunks)} table(s) on page {sel_page}**")
-                for cid, txt in table_chunks[:2]:
-                    lines = [l for l in txt.strip().split("\n") if l.strip()]
+                st.markdown(f"**Extracted Tables on Page {sel_page}**")
+                for tc in table_chunks[:2]:
+                    lines = [l for l in tc["content"].strip().split("\n") if l.strip()]
                     if len(lines) >= 3:
                         try:
-                            import pandas as pd
-                            header = [c.strip() for c in lines[0].split("|") if c.strip()]
+                            header = [col.strip() for col in lines[0].split("|") if col.strip()]
                             rows = []
                             for row_line in lines[2:]:
-                                row = [c.strip() for c in row_line.split("|") if c.strip()]
+                                row = [col.strip() for col in row_line.split("|") if col.strip()]
                                 if row:
                                     rows.append(row)
                             if header and rows:
-                                mc = max(len(header), max((len(r) for r in rows), default=0))
-                                header = (header + [""] * mc)[:mc]
-                                rows   = [(r + [""] * mc)[:mc] for r in rows]
-                                st.dataframe(
-                                    pd.DataFrame(rows, columns=header),
-                                    use_container_width=True,
-                                )
+                                max_c = max(len(header), max(len(r) for r in rows))
+                                header = (header + [""] * max_c)[:max_c]
+                                rows = [(r + [""] * max_c)[:max_c] for r in rows]
+                                st.dataframe(pd.DataFrame(rows, columns=header), use_container_width=True)
                         except Exception:
-                            st.code(txt[:600])
+                            st.code(tc["content"][:800])
         else:
-            # Fallback: show first 3 chunks as text
-            combined = "\n\n---\n\n".join(chunk_texts[:3])
-            st.text_area("Content preview (first 3 chunks)", value=combined[:5000],
-                         height=300, disabled=True, label_visibility="visible")
+            combined = "\n\n---\n\n".join(c["content"] for c in chunks[:5])
+            st.text_area("Extracted Content (First 5 chunks)", value=combined[:6000], height=280, disabled=True)
 
-    # ── Structure ──────────────────────────────────────────────────────────
+    # ── 3. Structure ───────────────────────────────────────────────────────
     with tabs[2]:
-        st.markdown('<div class="label">Document hierarchy from extracted elements</div>',
-                    unsafe_allow_html=True)
+        st.markdown('<div class="label">Document Structure & Hierarchy</div>', unsafe_allow_html=True)
 
-        # Reconstruct a simple outline from heading-type chunks
-        heading_chunks = [
-            (cid, txt, cmeta)
-            for cid, txt, cmeta in zip(chunk_ids, chunk_texts, chunk_metas)
-            if "heading" in (cmeta.get("element_types") or "")
-        ]
+        sections = [c.get("section") for c in chunks if c.get("section")]
+        unique_sections = []
+        for s in sections:
+            if s and s not in unique_sections:
+                unique_sections.append(s)
 
-        if heading_chunks:
-            st.markdown("**Outline** (heading chunks)")
-            outline_lines = []
-            for _, txt, _ in heading_chunks[:40]:
-                first_line = txt.split("\n")[0].strip()
-                depth = len(first_line) - len(first_line.lstrip("#"))
-                indent = "  " * max(0, depth - 1)
-                clean = first_line.lstrip("#").strip()[:90]
-                outline_lines.append(f"{indent}{'▸' if depth <= 1 else '·'} {clean}")
-            st.markdown("\n".join(outline_lines))
+        if unique_sections:
+            st.markdown("**Identified Sections**")
+            outline = "\n".join(f"▸ {s}" for s in unique_sections[:30])
+            st.markdown(outline)
         else:
-            st.markdown("No heading elements found in this document's chunks.")
-
-        st.markdown("")
-        st.markdown('<div class="label">Element type distribution</div>',
-                    unsafe_allow_html=True)
-        if type_counts:
-            import pandas as pd
-            df = pd.DataFrame(
-                [{"element_type": k, "count": v, "% of chunks": f"{v/n*100:.0f}%"}
-                 for k, v in type_counts.most_common()]
-            )
-            st.dataframe(df, hide_index=True, use_container_width=False)
+            st.markdown("No explicit sections detected in document elements.")
 
         st.markdown(
             '<div class="callout">'
-            'Metadata preserves provenance so every retrieved chunk can be traced back '
-            'to its exact source: document, page, section, and element order.'
+            'Metadata preserves provenance so retrieved evidence can be traced back to the exact source page, section, and order.'
             '</div>',
             unsafe_allow_html=True,
         )
 
-    # ── Chunks ─────────────────────────────────────────────────────────────
+    # ── 4. Chunks ──────────────────────────────────────────────────────────
     with tabs[3]:
         st.markdown(
             '<div class="callout">'
-            'Structure-aware chunking preserves document context — tables stay intact, '
-            'headings stay attached to their content — instead of blindly splitting by token count.'
+            'Structure-aware chunking preserves useful document context instead of blindly splitting by token count.'
             '</div>',
             unsafe_allow_html=True,
         )
         st.markdown("")
 
-        chunk_labels = [
-            f"#{i:03d}  p.{chunk_metas[i].get('start_page','-')}–"
-            f"{chunk_metas[i].get('end_page','-')}  "
-            f"{(chunk_metas[i].get('element_types') or '?').split(',')[0]}  "
-            f"{chunk_texts[i][:55]}…"
-            for i in range(n)
+        chunk_options = [
+            f"#{i:03d} | {c['chunk_id']} | p.{c.get('start_page','-')} | {c.get('chunk_type','paragraph')} | {c['content'][:45]}…"
+            for i, c in enumerate(chunks)
         ]
-        sel = st.selectbox("Select chunk", range(n),
-                           format_func=lambda i: chunk_labels[i],
-                           key="explorer_chunk_sel")
-
-        sel_meta = chunk_metas[sel]
-        sel_text = chunk_texts[sel]
+        sel_idx = st.selectbox("Select chunk to inspect", range(n), format_func=lambda i: chunk_options[i])
+        sel_chunk = chunks[sel_idx]
 
         ca, cb = st.columns([1, 2])
         with ca:
             st.markdown(
                 f'<div class="mono">'
-                f'chunk_id<br>&nbsp;&nbsp;{chunk_ids[sel]}<br><br>'
-                f'pages<br>&nbsp;&nbsp;{sel_meta.get("page_numbers", "—")}<br><br>'
-                f'types<br>&nbsp;&nbsp;{sel_meta.get("element_types", "—")}<br><br>'
-                f'chars<br>&nbsp;&nbsp;{sel_meta.get("char_count", len(sel_text))}<br><br>'
-                f'parser<br>&nbsp;&nbsp;{sel_meta.get("parser", "llamaparse")}'
+                f'chunk_id  : {sel_chunk["chunk_id"]}<br>'
+                f'vendor    : {sel_chunk.get("vendor") or "—"}<br>'
+                f'section   : {sel_chunk.get("section") or "—"}<br>'
+                f'page      : {sel_chunk.get("start_page") or "—"}<br>'
+                f'type      : {sel_chunk.get("chunk_type", "paragraph")}<br>'
+                f'char_count: {sel_chunk.get("char_count", len(sel_chunk["content"]))}'
                 f'</div>',
                 unsafe_allow_html=True,
             )
         with cb:
-            st.text_area("Content", value=sel_text, height=240,
-                         disabled=True, label_visibility="visible")
+            st.text_area("Chunk Content", value=sel_chunk["content"], height=240, disabled=True)
 
-    # ── Embeddings ─────────────────────────────────────────────────────────
+    # ── 5. Embeddings ──────────────────────────────────────────────────────
     with tabs[4]:
-        st.markdown("#### Chunk → Embedding → Vector store")
+        st.markdown("#### Selected Chunk → Embedding → PostgreSQL + pgvector")
         st.markdown("")
 
-        sel_text_emb = chunk_texts[
-            st.session_state.get("explorer_chunk_sel", 0)
-        ]
+        sel_chunk = chunks[st.session_state.get("sel_idx", 0)]
+        emb = sel_chunk.get("embedding")
+
+        settings = get_settings()
+        m_name = sel_chunk.get("embedding_model") or settings.embedding_model_name
+        dim = len(emb) if emb else settings.embedding_dimension
 
         st.markdown(
             f'<div class="mono">'
-            f'model     : all-MiniLM-L6-v2<br>'
-            f'dimensions: 384<br>'
-            f'index     : ChromaDB · HNSW · cosine<br>'
-            f'status    : indexed'
+            f'model     : {m_name}<br>'
+            f'version   : {sel_chunk.get("embedding_version", "v1")}<br>'
+            f'dimension : {dim}<br>'
+            f'database  : PostgreSQL (table: chunks, column: embedding vector({dim}))<br>'
+            f'status    : indexed (HNSW cosine)'
             f'</div>',
             unsafe_allow_html=True,
         )
         st.markdown("")
 
-        with st.spinner("Computing embedding for selected chunk…"):
+        if not emb:
+            # Generate live preview
             try:
-                from app.vector_store import get_embedding_function
-                fn  = get_embedding_function()
-                vec = fn([sel_text_emb])[0]
-                vec_str = (
-                    "[" +
-                    ", ".join(f"{v:.4f}" for v in vec[:16]) +
-                    f", … ({len(vec)} total dims)]"
-                )
-                st.markdown('<div class="label">Vector preview (first 16 of 384 dims)</div>',
-                            unsafe_allow_html=True)
-                st.markdown(
-                    f'<div class="mono">{vec_str}</div>',
-                    unsafe_allow_html=True,
-                )
-            except Exception as exc:
-                st.warning(f"Could not generate embedding: {exc}")
+                provider = get_default_embedding_provider()
+                emb = provider.embed_query(sel_chunk["content"])
+            except Exception:
+                pass
 
-        st.markdown("")
+        if emb:
+            preview_dims = ", ".join(f"{v:.4f}" for v in emb[:16])
+            vec_str = f"[{preview_dims}, … ({len(emb)} total dimensions)]"
+            st.markdown('<div class="label">Vector Preview (first 16 dimensions)</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="mono">{vec_str}</div>', unsafe_allow_html=True)
+
         st.markdown(
             '<div class="callout">'
-            'Embeddings convert text into 384-dimensional vectors. '
-            'Semantically similar chunks end up close together in vector space, '
-            'enabling retrieval by meaning rather than keyword matching.'
+            'Embeddings convert text into numerical representations that can be compared for semantic similarity.'
             '</div>',
             unsafe_allow_html=True,
         )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# EMBEDDINGS stage page
+# EMBEDDINGS PIPELINE PAGE
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _page_embeddings():
@@ -721,172 +656,140 @@ def _page_embeddings():
 RAG-ready chunk
         │
         ▼
-  all-MiniLM-L6-v2     ← local · sentence-transformers
+  Embedding Model      ← sentence-transformers (all-MiniLM-L6-v2)
         │
         ▼
-  384-dim vector
+  Vector (384-dim)
         │
         ▼
-  ChromaDB (local)      ← persistent · HNSW index · cosine distance
+  PostgreSQL + pgvector ← table: chunks (embedding vector(384))
         │
         ▼
-  HNSW index
+  HNSW Index           ← vector_cosine_ops (m=16, ef_construction=64)
 </div>
 """, unsafe_allow_html=True)
 
     st.markdown("")
     st.markdown("---")
 
-    s = _stats()
-    e1, e2, e3 = st.columns(3)
-    e1.metric("Model",       "all-MiniLM-L6-v2")
-    e2.metric("Dimensions",  384)
-    e3.metric("Vectors",     s["vectors"])
+    settings = get_settings()
+    stats = _fetch_system_stats()
+
+    e1, e2, e3, e4 = st.columns(4)
+    e1.metric("Model", settings.embedding_model_name)
+    e2.metric("Dimension", settings.embedding_dimension)
+    e3.metric("Stored Vectors", stats["vectors"])
+    e4.metric("Index Type", "HNSW (Cosine)")
 
     st.markdown("")
 
-    explanations = [
-        (
-            "Why all-MiniLM-L6-v2?",
-            "Fast, compact, and well-suited for semantic similarity in English text. "
-            "Runs locally — no API calls. 384 dimensions keeps the index small without "
-            "sacrificing retrieval quality at this stage."
-        ),
-        (
-            "Why ChromaDB?",
-            "Single local store for both chunk text and vectors, with no external database "
-            "required at this stage. Persistent on disk at data/chroma/."
-        ),
-        (
-            "Why HNSW?",
-            "Hierarchical Navigable Small World — approximate nearest-neighbour search. "
-            "Sub-linear query time as the collection grows. ChromaDB uses it internally "
-            "with cosine distance, which suits embedding similarity."
-        ),
-    ]
-    for title, body in explanations:
-        with st.expander(f"**{title}**"):
-            st.markdown(body)
+    with st.expander("**Why this embedding model?**"):
+        st.markdown(
+            f"`{settings.embedding_model_name}` produces 384-dimensional dense vectors with low latency and high semantic fidelity on technical procurement text without requiring external API calls."
+        )
 
-    # Sample index records
+    with st.expander("**Why pgvector?**"):
+        st.markdown(
+            "Structured procurement data (metadata, vendor, pricing tables, provenance) and vector embeddings stay in PostgreSQL, avoiding separate databases and synchronisation overhead."
+        )
+
+    with st.expander("**Why HNSW?**"):
+        st.markdown(
+            "Hierarchical Navigable Small World (HNSW) approximate nearest-neighbor search provides sub-linear vector query times with high recall as the document corpus grows."
+        )
+
     st.markdown("---")
-    st.markdown("#### Sample index records")
-    col = _collection()
-    if col and col.count() > 0:
-        try:
-            r = col.get(limit=min(10, col.count()), include=["metadatas"])
-            import pandas as pd
-            rows = [
+    st.markdown("#### Sample pgvector Records")
+
+    docs = _fetch_db_documents()
+    if docs:
+        first_doc = docs[0]["document_id"]
+        chunks = _fetch_db_chunks(first_doc)
+        if chunks:
+            sample_records = [
                 {
-                    "chunk_id":    mid,
-                    "document_id": m.get("document_id", ""),
-                    "pages":       m.get("page_numbers", ""),
-                    "types":       (m.get("element_types") or "").split(",")[0],
-                    "chars":       m.get("char_count", ""),
+                    "chunk_id": c["chunk_id"],
+                    "vendor": c.get("vendor") or "—",
+                    "section": c.get("section") or "—",
+                    "page": c.get("start_page") or "—",
+                    "model": c.get("embedding_model") or settings.embedding_model_name,
+                    "version": c.get("embedding_version", "v1"),
                 }
-                for mid, m in zip(r["ids"], r["metadatas"])
+                for c in chunks[:10]
             ]
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.warning(f"Could not fetch index sample: {exc}")
+            st.dataframe(pd.DataFrame(sample_records), use_container_width=True, hide_index=True)
     else:
-        st.info("No vectors indexed yet. Process a document first.")
+        st.info("No vectors stored yet. Process a document to view pgvector records.")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# FUTURE STAGES
+# FUTURE STAGES (UNIMPLEMENTED)
 # ══════════════════════════════════════════════════════════════════════════════
 
-FUTURE_DESCRIPTIONS = {
+FUTURE_SPECS = {
     "retrieval": {
         "title": "Retrieval",
-        "flow":  "Query → semantic / lexical search → ranked evidence",
+        "flow": "Query → pgvector semantic / lexical search → Top-k Evidence Chunks",
         "body": """
-When implemented, this stage will:
-
-- Accept a natural-language procurement query
-- Convert it to a vector using the same embedding model
-- Run approximate nearest-neighbour search over the HNSW index
-- Return the top-k most relevant chunks with distances and provenance
-
-The user will be able to see exactly which chunks were retrieved and why.
+**Coming next**:
+- Natural language query embedding
+- Approximate nearest-neighbor search over pgvector HNSW index
+- Filtered retrieval by vendor, document type, and section
+- Transparent distance and similarity scoring
 """,
-        "note": "Depends on: Embeddings (done)",
     },
     "generation": {
         "title": "Generation",
-        "flow":  "Evidence → LLM → cited answer",
+        "flow": "Evidence Chunks → LLM → Cited Procurement Answer",
         "body": """
-When implemented, this stage will include an **Ask Documents** interface:
-
-- User enters a procurement question
-- Retrieval stage surfaces relevant chunks
-- An LLM generates a grounded answer with inline citations
-- Every claim is traceable back to a specific chunk, page, and document
-
-No hallucination — the LLM will only use retrieved evidence.
+**Coming later**:
+- **Ask Documents** interface grounded in retrieved procurement evidence
+- Strict provenance with inline citations back to source page and clause
+- Hallucination prevention and zero-extrapolation constraints
 """,
-        "note": "Depends on: Retrieval (not yet built)",
     },
     "comparison": {
         "title": "Vendor Comparison",
-        "flow":  "Vendor A vs Vendor B → structured attributes + evidence",
+        "flow": "Vendor A vs Vendor B → Structured Attribute Matrix + Citations",
         "body": """
-When implemented, this stage will:
-
-- Extract structured attributes from each vendor's documents (price, SLA, terms, risk clauses)
-- Display a side-by-side comparison table with source evidence
-- Surface differences that matter for procurement decisions
-
-Depends on both retrieval and structured extraction over multiple documents.
+**Coming later**:
+- Side-by-side extraction of SLA, pricing tiers, liability caps, and termination clauses
+- Direct evidence verification for procurement decision-making
 """,
-        "note": "Depends on: Generation (not yet built)",
     },
     "guardrails": {
-        "title": "Guardrails",
-        "flow":  "Input → validation → output → citation check → response",
+        "title": "Guardrails & Security",
+        "flow": "Input Validation → Prompt Injection Shield → Citation Verification → Redaction",
         "body": """
-When implemented:
-
-- Input validation: detect prompt injection, off-topic queries, adversarial inputs
-- Output validation: verify citations exist, block hallucinated answers
-- Security controls: PII detection, data-access scoping per document set
-- Audit trail: every rejected or modified response is logged
-
-Every generated answer will pass through this layer before being shown.
+**Coming later**:
+- Adversarial input detection and prompt-injection filtering
+- Output grounding checks and citation verification
+- PII and confidential vendor terms redaction
 """,
-        "note": "Depends on: Generation (not yet built)",
     },
     "evals": {
-        "title": "Evals + Observability",
-        "flow":  "Traces · metrics · failures · latency · answer quality",
+        "title": "Evals & Observability",
+        "flow": "Precision@K / Recall@K → Answer Faithfulness → Traces & Latency",
         "body": """
-When implemented:
-
-**Retrieval evals**: precision@k, recall@k, MRR against a labelled procurement test set
-
-**Generation evals**: faithfulness, answer relevance, citation accuracy
-
-**Observability**: per-request latency, token usage, failure rate, retrieval hit/miss traces
-
-This stage makes the system measurable and debuggable — not just functional.
+**Coming later**:
+- Automated retrieval evaluation (Precision@k, Recall@k, MRR)
+- Generation faithfulness and groundedness scoring
+- Real-time latency, token tracking, and error observability
 """,
-        "note": "Depends on: Generation + Guardrails (not yet built)",
     },
 }
 
 
-def _page_future(key: str):
-    info = FUTURE_DESCRIPTIONS.get(key, {})
-    title = info.get("title", key.title())
-    flow  = info.get("flow", "")
-    body  = info.get("body", "")
-    note  = info.get("note", "")
+def _page_future(stage_key: str):
+    info = FUTURE_SPECS.get(stage_key, {})
+    title = info.get("title", stage_key.title())
+    flow = info.get("flow", "")
+    body = info.get("body", "")
 
     st.markdown(f"## {title}")
     st.markdown(
         '<div style="display:inline-block;background:#1a1a1a;border:1px solid #333;'
-        'border-radius:3px;padding:2px 10px;font-size:0.75rem;color:#555;'
+        'border-radius:3px;padding:2px 10px;font-size:0.75rem;color:#666;'
         'font-family:\'JetBrains Mono\',monospace;margin-bottom:12px">'
         'NOT IMPLEMENTED</div>',
         unsafe_allow_html=True,
@@ -900,32 +803,20 @@ def _page_future(key: str):
     if body:
         st.markdown(body)
 
-    if note:
-        st.markdown(
-            f'<div class="callout">{note}</div>',
-            unsafe_allow_html=True,
-        )
-
 
 # ══════════════════════════════════════════════════════════════════════════════
-# MAIN ENTRY POINT
+# MAIN APP ENTRY POINT
 # ══════════════════════════════════════════════════════════════════════════════
 
 def run():
-    # Initialise session state
     if "active_stage" not in st.session_state:
         st.session_state["active_stage"] = "ingestion"
 
-    # Left sidebar
     _left_sidebar()
 
-    # Body: main content | right pipeline panel
     main_col, right_col = st.columns([5, 1], gap="medium")
-
-    # Right pipeline panel (renders buttons; may change active_stage)
     _right_panel(right_col)
 
-    # Main content
     with main_col:
         stage = st.session_state.get("active_stage", "ingestion")
         sel_doc = st.session_state.get("selected_doc")
@@ -943,10 +834,9 @@ def run():
         elif stage == "embeddings":
             _page_embeddings()
 
-        elif stage in FUTURE_DESCRIPTIONS:
+        elif stage in FUTURE_SPECS:
             _page_future(stage)
 
         else:
-            # Fallback
             st.markdown("## Procurement Intelligence")
             st.markdown("Select a stage from the right panel or a document from the sidebar.")

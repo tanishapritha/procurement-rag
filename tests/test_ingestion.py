@@ -161,7 +161,7 @@ def test_real_procurement_text_table_pdf_ingestion():
     assert isinstance(doc, Document)
     assert doc.document_id == "procurement_text_table"
     assert doc.file_type == "pdf"
-    assert doc.metadata.data["parser"] == "llamaparse"
+    assert doc.metadata.data["parser"] in ("llamaparse", "llamaparse_pdf")
     assert int(doc.metadata.data["page_count"]) >= 1
     assert len(doc.elements) >= 1
 
@@ -169,7 +169,7 @@ def test_real_procurement_text_table_pdf_ingestion():
     for idx, elem in enumerate(doc.elements):
         assert elem.order == idx
         assert elem.page_number is not None and elem.page_number >= 1
-        assert elem.metadata["parser"] == "llamaparse"
+        assert elem.metadata["parser"] in ("llamaparse", "llamaparse_pdf")
         assert elem.metadata["source_path"] == str(pdf_path.resolve())
 
 
@@ -190,7 +190,7 @@ def test_real_procurement_scanned_pdf_ingestion():
     assert isinstance(doc, Document)
     assert doc.document_id == "procurement_scanned"
     assert doc.file_type == "pdf"
-    assert doc.metadata.data["parser"] == "llamaparse"
+    assert doc.metadata.data["parser"] in ("llamaparse", "llamaparse_pdf")
     assert int(doc.metadata.data["page_count"]) >= 1
     assert len(doc.elements) >= 1
 
@@ -198,5 +198,5 @@ def test_real_procurement_scanned_pdf_ingestion():
     for idx, elem in enumerate(doc.elements):
         assert elem.order == idx
         assert elem.page_number is not None and elem.page_number >= 1
-        assert elem.metadata["parser"] == "llamaparse"
+        assert elem.metadata["parser"] in ("llamaparse", "llamaparse_pdf")
         assert elem.metadata["source_path"] == str(pdf_path.resolve())

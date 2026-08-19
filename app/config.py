@@ -24,11 +24,41 @@ class Settings(BaseModel):
     log_level: str = Field(default="INFO")
     llamaparse_api_key: str = Field(default="")
 
+    # PostgreSQL & pgvector Database Settings
+    postgres_host: str = Field(default="localhost")
+    postgres_port: int = Field(default=5432)
+    postgres_user: str = Field(default="postgres")
+    postgres_password: str = Field(default="postgres")
+    postgres_db: str = Field(default="procurement_rag")
+    database_url: str = Field(default="")
+
+    # Embedding Settings
+    embedding_model_name: str = Field(default="all-MiniLM-L6-v2")
+    embedding_dimension: int = Field(default=384)
+    embedding_batch_size: int = Field(default=32)
+
+    # Chunking Settings
+    max_chunk_chars: int = Field(default=1200)
+    min_chunk_chars: int = Field(default=150)
+    chunk_overlap: int = Field(default=100)
+
     @property
     def is_llamaparse_configured(self) -> bool:
         """Return True if a valid LlamaParse API key is set."""
         key = self.llamaparse_api_key.strip()
         return bool(key and key != "your_llamaparse_api_key_here")
+
+    @property
+    def effective_database_url(self) -> str:
+        """Return SQLAlchemy-compatible PostgreSQL connection string."""
+        if self.database_url and self.database_url.strip():
+            url = self.database_url.strip()
+            if url.startswith("postgres://"):
+                url = url.replace("postgres://", "postgresql+psycopg://", 1)
+            elif url.startswith("postgresql://") and "+psycopg" not in url:
+                url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+            return url
+        return f"postgresql+psycopg://{self.postgres_user}:{self.postgres_password}@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
 
     @property
     def data_raw_dir(self) -> Path:
@@ -47,6 +77,18 @@ def get_settings() -> Settings:
         app_env=os.getenv("APP_ENV", "development"),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         llamaparse_api_key=os.getenv("LLAMAPARSE_API_KEY", ""),
+        postgres_host=os.getenv("POSTGRES_HOST", "localhost"),
+        postgres_port=int(os.getenv("POSTGRES_PORT", "5432")),
+        postgres_user=os.getenv("POSTGRES_USER", "postgres"),
+        postgres_password=os.getenv("POSTGRES_PASSWORD", "postgres"),
+        postgres_db=os.getenv("POSTGRES_DB", "procurement_rag"),
+        database_url=os.getenv("DATABASE_URL", ""),
+        embedding_model_name=os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2"),
+        embedding_dimension=int(os.getenv("EMBEDDING_DIMENSION", "384")),
+        embedding_batch_size=int(os.getenv("EMBEDDING_BATCH_SIZE", "32")),
+        max_chunk_chars=int(os.getenv("MAX_CHUNK_CHARS", "1200")),
+        min_chunk_chars=int(os.getenv("MIN_CHUNK_CHARS", "150")),
+        chunk_overlap=int(os.getenv("CHUNK_OVERLAP", "100")),
     )
 
 
