@@ -11,7 +11,9 @@ from app.parsers.base import (
     ArchiveSecurityError,
     BaseParser,
     CorruptFileError,
+    EmptyDocumentError,
     ParserError,
+    PasswordProtectedError,
     UnsupportedFormatError,
 )
 
@@ -52,10 +54,16 @@ class ZIPParser(BaseParser):
 
             try:
                 with zipfile.ZipFile(file_path, "r") as archive:
-                    # 1. Zip-slip security validation
+                    # 1. Zip-slip security validation and password check
                     for member in archive.infolist():
+                        if member.flag_bits & 0x1:
+                            raise PasswordProtectedError(
+                                f"ZIP archive '{file_path.name}' contains password-protected/encrypted entry: '{member.filename}'"
+                            )
+
                         # Disallow absolute paths and traversal components
-                        if member.filename.startswith("/") or ".." in member.filename.replace("\\", "/").split("/"):
+                        norm_name = member.filename.replace("\\", "/")
+                        if norm_name.startswith("/") or ".." in norm_name.split("/"):
                             raise ArchiveSecurityError(
                                 f"Insecure ZIP entry detected: '{member.filename}' (potential path traversal attack)."
                             )
@@ -68,8 +76,14 @@ class ZIPParser(BaseParser):
                     # 2. Extract contents safely
                     archive.extractall(temp_dir_path)
 
-            except ArchiveSecurityError:
+            except (ArchiveSecurityError, PasswordProtectedError):
                 raise
+            except RuntimeError as exc:
+                if "encrypted" in str(exc).lower() or "password" in str(exc).lower():
+                    raise PasswordProtectedError(
+                        f"ZIP archive '{file_path.name}' is password protected: {exc}"
+                    ) from exc
+                raise CorruptFileError(f"Failed to read ZIP archive '{file_path.name}': {exc}") from exc
             except Exception as exc:
                 raise CorruptFileError(f"Failed to read ZIP archive '{file_path.name}': {exc}") from exc
 
@@ -77,14 +91,33 @@ class ZIPParser(BaseParser):
             extracted_files = [p for p in temp_dir_path.rglob("*") if p.is_file() and not p.name.startswith(".")]
 
             if not extracted_files:
-                return []
+                raise EmptyDocumentError(f"ZIP archive '{file_path.name}' contains no files.")
+
+            valid_processed_count = 0
 
             for child_file in sorted(extracted_files):
                 rel_path = child_file.relative_to(temp_dir_path)
                 child_ext = child_file.suffix.lower()
 
-                # Ignore nested ZIPs or unsupported system files
+                # Check if format is supported
                 if child_ext == ".zip" or not self.router.is_supported(child_file):
+                    elements.append(
+                        DocumentElement(
+                            element_id=f"{document_id}-e{order}",
+                            document_id=document_id,
+                            element_type=ElementType.PARAGRAPH,
+                            content=f"*Archive entry '{rel_path.as_posix()}' skipped (unsupported format '{child_ext}').*",
+                            order=order,
+                            section=f"Archive: {rel_path.as_posix()}",
+                            metadata={
+                                "source_path": str(file_path),
+                                "source_format": "zip",
+                                "archive_entry": rel_path.as_posix(),
+                                "status": "skipped_unsupported_format",
+                            },
+                        )
+                    )
+                    order += 1
                     continue
 
                 child_doc_id = f"{document_id}_{rel_path.stem}"
@@ -100,6 +133,7 @@ class ZIPParser(BaseParser):
                         section=f"Archive: {rel_path.as_posix()}",
                         metadata={
                             "source_path": str(file_path),
+                            "source_format": "zip",
                             "archive_entry": rel_path.as_posix(),
                             "parser": "zip_parser",
                         },
@@ -116,8 +150,8 @@ class ZIPParser(BaseParser):
                         ce.metadata["archive_entry"] = rel_path.as_posix()
                         elements.append(ce)
                         order += 1
+                    valid_processed_count += 1
                 except Exception as exc:
-                    # Record parser note for failed child file without failing entire archive
                     elements.append(
                         DocumentElement(
                             element_id=f"{document_id}-e{order}",
@@ -128,11 +162,17 @@ class ZIPParser(BaseParser):
                             section=f"Archive: {rel_path.as_posix()}",
                             metadata={
                                 "source_path": str(file_path),
+                                "source_format": "zip",
                                 "archive_entry": rel_path.as_posix(),
                                 "parser_error": str(exc),
                             },
                         )
                     )
                     order += 1
+
+            if valid_processed_count == 0:
+                raise EmptyDocumentError(
+                    f"ZIP archive '{file_path.name}' contains no readable supported document files."
+                )
 
         return elements

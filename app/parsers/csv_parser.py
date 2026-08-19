@@ -6,7 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from app.models import DocumentElement, ElementType
-from app.parsers.base import BaseParser, CorruptFileError, ParserError
+from app.parsers.base import (
+    BaseParser,
+    CorruptFileError,
+    EmptyDocumentError,
+    InvalidEncodingError,
+    MalformedFileError,
+    ParserError,
+)
 
 ENCODINGS_TO_TRY = ("utf-8-sig", "utf-8", "latin-1", "cp1252", "iso-8859-1")
 
@@ -16,6 +23,11 @@ class CSVParser(BaseParser):
 
     def parse(self, file_path: Path, document_id: str) -> list[DocumentElement]:
         raw_bytes = file_path.read_bytes()
+
+        # Check for binary null bytes which indicate non-text / corrupt files
+        if b"\x00" in raw_bytes[:1024]:
+            raise CorruptFileError(f"CSV file '{file_path.name}' contains null bytes (corrupt or binary file).")
+
         text_content: str | None = None
         used_encoding: str = "utf-8"
 
@@ -28,7 +40,9 @@ class CSVParser(BaseParser):
                 continue
 
         if text_content is None:
-            raise CorruptFileError(f"Unable to decode CSV '{file_path.name}' with supported encodings.")
+            raise InvalidEncodingError(
+                f"Unable to decode CSV '{file_path.name}' with supported encodings (tried {', '.join(ENCODINGS_TO_TRY)})."
+            )
 
         # Detect delimiter using Sniffer
         sample = text_content[:4096]
@@ -39,15 +53,20 @@ class CSVParser(BaseParser):
         except Exception:
             delimiter = ","
 
-        reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
-        rows: list[list[str]] = []
-        for r in reader:
-            cleaned_row = [col.strip().replace("\n", " ") for col in r]
-            if any(cleaned_row):
-                rows.append(cleaned_row)
+        try:
+            reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
+            rows: list[list[str]] = []
+            for r in reader:
+                cleaned_row = [col.strip().replace("\n", " ") for col in r]
+                if any(cleaned_row):
+                    rows.append(cleaned_row)
+        except csv.Error as exc:
+            raise MalformedFileError(f"Malformed CSV formatting in '{file_path.name}': {exc}") from exc
+        except Exception as exc:
+            raise CorruptFileError(f"Failed to read CSV '{file_path.name}': {exc}") from exc
 
         if not rows:
-            return []
+            raise EmptyDocumentError(f"CSV file '{file_path.name}' contains no readable rows.")
 
         col_count = max(len(r) for r in rows)
         padded_rows = [r + [""] * (col_count - len(r)) for r in rows]
@@ -69,6 +88,7 @@ class CSVParser(BaseParser):
                 section="Data Table",
                 metadata={
                     "source_path": str(file_path),
+                    "source_format": "csv",
                     "parser": "csv_parser",
                     "encoding": used_encoding,
                     "delimiter": repr(delimiter),

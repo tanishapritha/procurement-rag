@@ -7,7 +7,13 @@ from llama_parse import LlamaParse
 
 from app.config import get_logger, get_settings
 from app.models import DocumentElement, ElementType
-from app.parsers.base import BaseParser, CorruptFileError, ParserError
+from app.parsers.base import (
+    BaseParser,
+    CorruptFileError,
+    EmptyDocumentError,
+    ParserError,
+    PasswordProtectedError,
+)
 
 logger = get_logger(__name__)
 
@@ -21,7 +27,7 @@ def classify_markdown_element(text: str) -> ElementType:
         return ElementType.HEADING
     if "|" in stripped and "\n" in stripped and "-" in stripped:
         return ElementType.TABLE
-    if stripped.startswith(("- ", "* ", "+ ")) or (
+    if stripped.startswith(("- ", "* ", "+ ", "• ")) or (
         stripped[0].isdigit() and ". " in stripped[:4]
     ):
         return ElementType.LIST
@@ -32,6 +38,16 @@ class PDFParser(BaseParser):
     """Parser for PDF documents using LlamaParse."""
 
     def parse(self, file_path: Path, document_id: str) -> list[DocumentElement]:
+        # Validate PDF header
+        try:
+            header = file_path.read_bytes()[:1024]
+            if b"%PDF" not in header:
+                raise CorruptFileError(f"File '{file_path.name}' is missing valid PDF header marker (%PDF).")
+        except CorruptFileError:
+            raise
+        except Exception as exc:
+            raise CorruptFileError(f"Failed to read PDF '{file_path.name}': {exc}") from exc
+
         settings = get_settings()
         if not settings.is_llamaparse_configured:
             raise ParserError("LLAMAPARSE_API_KEY is not configured in environment or .env file.")
@@ -44,6 +60,9 @@ class PDFParser(BaseParser):
             )
             raw_docs = parser.load_data(str(file_path))
         except Exception as exc:
+            err_msg = str(exc).lower()
+            if "password" in err_msg or "encrypt" in err_msg:
+                raise PasswordProtectedError(f"PDF '{file_path.name}' is password protected: {exc}") from exc
             raise CorruptFileError(f"LlamaParse failed on {file_path.name}: {exc}") from exc
 
         elements: list[DocumentElement] = []
@@ -78,10 +97,14 @@ class PDFParser(BaseParser):
                         section=current_section,
                         metadata={
                             "source_path": str(file_path),
+                            "source_format": "pdf",
                             "parser": "llamaparse_pdf",
                         },
                     )
                 )
                 order += 1
+
+        if not elements:
+            raise EmptyDocumentError(f"PDF document '{file_path.name}' produced no extractable elements.")
 
         return elements

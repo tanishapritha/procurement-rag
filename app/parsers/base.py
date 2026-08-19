@@ -19,12 +19,28 @@ class CorruptFileError(ParserError):
     """Raised when a file cannot be parsed due to corruption."""
 
 
+class InvalidEncodingError(ParserError):
+    """Raised when text encoding cannot be decoded or is invalid."""
+
+
+class PasswordProtectedError(ParserError):
+    """Raised when a document is password protected or encrypted."""
+
+
+class MalformedFileError(ParserError):
+    """Raised when spreadsheet, table, or structured data format is malformed."""
+
+
 class EmptyFileError(ParserError):
-    """Raised when input file is empty."""
+    """Raised when input file is 0 bytes or contains no parseable content."""
+
+
+class EmptyDocumentError(EmptyFileError):
+    """Raised when a parsed document produces zero content elements."""
 
 
 class ArchiveSecurityError(ParserError):
-    """Raised when an archive contains insecure entries (e.g. zip-slip)."""
+    """Raised when an archive contains insecure entries (e.g. zip-slip path traversal)."""
 
 
 class BaseParser(ABC):

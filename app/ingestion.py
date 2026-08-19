@@ -11,8 +11,12 @@ from app.models import Document, DocumentElement, DocumentMetadata, ElementType
 from app.parsers.base import (
     ArchiveSecurityError,
     CorruptFileError,
+    EmptyDocumentError,
     EmptyFileError as ParserEmptyFileError,
+    InvalidEncodingError,
+    MalformedFileError,
     ParserError,
+    PasswordProtectedError,
     UnsupportedFormatError,
 )
 from app.parsers.router import get_default_router
