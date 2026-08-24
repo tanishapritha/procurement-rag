@@ -69,10 +69,16 @@ class DenseRetriever:
         query: str,
         top_k: int = 10,
         filters: RetrievalFilter | None = None,
+        access_scope: Any | None = None,
     ) -> list[RetrievalResult]:
         clean_query = query.strip() if query else ""
         if not clean_query:
             return []
+
+        # Integrate AccessScope into RetrievalFilter
+        if access_scope is not None:
+            from app.security.access import apply_access_scope_to_filter
+            filters = apply_access_scope_to_filter(access_scope, filters)
 
         collection = (
             get_vector_store(collection_name=self.collection_name)
@@ -134,6 +140,12 @@ class DenseRetriever:
                 doc_id = meta.get("document_id", "")
                 vendor = meta.get("vendor") or (doc_id.split("_")[0].title() if "_" in doc_id else None)
                 section = meta.get("section") or meta.get("primary_element_type")
+
+                # Scope verification
+                if access_scope is not None:
+                    from app.security.access import is_chunk_in_scope
+                    if not is_chunk_in_scope(meta, access_scope):
+                        continue
 
                 # Apply post-filtering for text-based section filter
                 if filters and filters.section and filters.section.lower() not in (section or "").lower():
@@ -220,10 +232,15 @@ class LexicalRetriever:
         query: str,
         top_k: int = 10,
         filters: RetrievalFilter | None = None,
+        access_scope: Any | None = None,
     ) -> list[RetrievalResult]:
         clean_query = query.strip() if query else ""
         if not clean_query:
             return []
+
+        if access_scope is not None:
+            from app.security.access import apply_access_scope_to_filter
+            filters = apply_access_scope_to_filter(access_scope, filters)
 
         if not self._build_index_if_needed() or self._bm25 is None:
             return []
@@ -250,6 +267,12 @@ class LexicalRetriever:
             doc_id = meta.get("document_id", "")
             vendor = meta.get("vendor") or (doc_id.split("_")[0].title() if "_" in doc_id else None)
             section = meta.get("section") or meta.get("primary_element_type")
+
+            # Apply AccessScope
+            if access_scope is not None:
+                from app.security.access import is_chunk_in_scope
+                if not is_chunk_in_scope(meta, access_scope):
+                    continue
 
             # Apply filters
             if filters:
@@ -314,14 +337,19 @@ class HybridRetriever:
         query: str,
         top_k: int = 10,
         filters: RetrievalFilter | None = None,
+        access_scope: Any | None = None,
         dense_weight: float = 0.5,
         lexical_weight: float = 0.5,
     ) -> list[RetrievalResult]:
         """Execute hybrid search using Reciprocal Rank Fusion (RRF)."""
         candidate_k = max(top_k * 2, 20)
 
-        dense_results = self.dense_retriever.retrieve(query, top_k=candidate_k, filters=filters)
-        lexical_results = self.lexical_retriever.retrieve(query, top_k=candidate_k, filters=filters)
+        dense_results = self.dense_retriever.retrieve(
+            query, top_k=candidate_k, filters=filters, access_scope=access_scope
+        )
+        lexical_results = self.lexical_retriever.retrieve(
+            query, top_k=candidate_k, filters=filters, access_scope=access_scope
+        )
 
         if not dense_results and not lexical_results:
             return []
@@ -403,7 +431,8 @@ def search_hybrid(
     query: str,
     top_k: int = 5,
     filters: RetrievalFilter | None = None,
+    access_scope: Any | None = None,
 ) -> list[RetrievalResult]:
     """Convenience helper to run hybrid search."""
     retriever = HybridRetriever()
-    return retriever.retrieve(query=query, top_k=top_k, filters=filters)
+    return retriever.retrieve(query=query, top_k=top_k, filters=filters, access_scope=access_scope)

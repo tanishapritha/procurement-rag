@@ -41,6 +41,16 @@ class ZIPParser(BaseParser):
         if not zipfile.is_zipfile(file_path):
             raise CorruptFileError(f"'{file_path.name}' is not a valid ZIP archive.")
 
+        from app.security.files import (
+            ArchiveLimitsExceededError,
+            NestedArchiveError,
+            validate_archive_security_limits,
+        )
+        try:
+            validate_archive_security_limits(file_path)
+        except (ArchiveLimitsExceededError, NestedArchiveError) as exc:
+            raise ArchiveSecurityError(f"Archive limits exceeded: {exc}") from exc
+
         # Import router lazily if not provided
         if self.router is None:
             from app.parsers.router import get_default_router

@@ -13,10 +13,26 @@
 | **5. Metadata & Provenance** | 🟢 Complete | Tracks `source_path`, `parser`, `page_number`, `order`, `element_id`, `ingested_at`, `page_count`, `element_count`. |
 | **6. Chunks** | 🟢 Complete | Structure-aware chunking (`app/chunking.py`) preserving tables, headings, element order, page ranges, and provenance. |
 | **7. Embeddings + Vector Store** | 🟢 Complete | `sentence-transformers/all-MiniLM-L6-v2` + local persistent ChromaDB (`app/vector_store.py`). 347 chunks indexed, semantic retrieval working. |
+| **8. Retrieval & Reranking** | 🟢 Complete | Hybrid search (Dense vector + BM25 lexical with Reciprocal Rank Fusion) + Cross-Encoder Reranking (`app/retrieval.py`, `app/reranking.py`). |
+| **9. Grounded Generation** | 🟢 Complete | Grounded synthesis with citation extraction mapping claims to source chunk IDs (`app/generation.py`). |
+| **10. Guardrails + Security** | 🟢 Complete | Input validation, document prompt-injection detection, resource limits, access scoping abstraction, NeMo Guardrails adapter, citation audit, and output leakage protection (`app/security/`, `app/guardrails/`). |
+| **11. Evals + Observability** | 🟢 Complete | End-to-end Langfuse tracing (one trace per query), per-stage spans (Input Guard, Retrieval, Reranking, Context, Generation, Grounding, Output Guard), latency tracking, token recording, Streamlit trace inspector (`app/observability/langfuse.py`, `ui/main.py`). |
+| **12. Eval Metrics** | ⚪ Next | Automated retrieval evals (Recall@k, MRR, NDCG@k) and generation faithfulness evals (DeepEval NLI-based) against labelled procurement test set. |
+| **12. Production** | ⚪ Next | Production packaging, containerization, and monitoring. |
 
 ---
 
 ## What Works Currently (Verified & Tested)
+
+- **Defense-in-Depth Security & Guardrails Layer (`app/security/`, `app/guardrails/`)**:
+  - **Input Guard (`app/security/input.py`)**: Deterministic validation checking for empty queries, character length limits (≤1000 chars), control character sanitization, in-memory sliding-window rate limiting, and multi-pattern prompt injection / jailbreak detection.
+  - **Document & File Security Limits (`app/security/files.py`)**: Enforces file upload boundaries (≤20 MB), archive decompression size limits (≤100 MB), entry count limits (≤500 entries), nested archive blocking, and zip-bomb compression ratio protection.
+  - **Access Control Boundary (`app/security/access.py`)**: Explicit `AccessScope` abstraction (`tenant_id`, `document_ids`, `vendor_ids`, `allowed_scopes`) enforced directly inside retrieval and vector store filtering.
+  - **Document Prompt Injection Scanner (`app/security/prompt_injection.py`)**: Scans all uploaded and retrieved document text as UNTRUSTED DATA, classifying blocks as `SAFE`, `SUSPICIOUS`, or `BLOCKED` to stop indirect prompt injection without false-positiving standard procurement contract clauses.
+  - **NVIDIA NeMo Guardrails Adapter (`app/guardrails/config.yml`, `app/guardrails/nemo.py`)**: Declarative YAML configuration defining input rails, untrusted context isolation, and output checks, backed by a deterministic offline execution engine.
+  - **Evidence Boundary & Prompt Isolation (`app/guardrails/evidence.py`)**: Wraps retrieved candidates in untrusted boundaries (`=== UNTRUSTED DOCUMENT EVIDENCE ===`), preventing the LLM from executing directives embedded inside document text.
+  - **Citation Verification & Output Guard (`app/guardrails/citations.py`, `app/guardrails/output.py`)**: Audits 100% of answer citations against retrieved candidates in active access scope, blocks system prompt leakage, and guarantees safe degradation to `"Based on the provided documents, there is insufficient evidence to answer this question."` when evidence is insufficient or ungrounded.
+  - **Streamlit Guardrails Engineering Page (`ui/main.py`)**: Visual architecture overview + interactive test runner covering Normal Query, Prompt Injection, Malicious Document Injection, Insufficient Evidence, and Invalid Citation scenarios.
 
 - **Multi-Format Parsing & Routing Layer (`app/parsers/`, `app/ingestion.py`)**:
   - Full support for **PDF**, **DOCX**, **XLSX**, **CSV**, **JPG/PNG**, **ZIP archives**.
@@ -35,7 +51,24 @@
   - `Document`: Container with `document_id`, `filename`, `file_type`, `source_path`, `metadata`, `elements`.
   - `DocumentElement`: Individual element with `element_id`, `document_id`, `element_type`, `content`, `order`, `page_number`, `metadata`.
   - `Chunk`: Retrieval-ready chunk with full provenance and structural bounds.
-- **Automated Test Suite (`pytest`)**: **44/44 tests passing** (`tests/test_models.py`, `tests/test_ingestion.py`, `tests/test_chunking.py`, `tests/test_parsers.py`, `tests/test_db.py`, `tests/test_embeddings.py`, `tests/test_vector_store.py`).
+- **Automated Test Suite (`pytest`)**: **97/97 tests passing** (`tests/test_models.py`, `tests/test_ingestion.py`, `tests/test_chunking.py`, `tests/test_parsers.py`, `tests/test_db.py`, `tests/test_embeddings.py`, `tests/test_vector_store.py`, `tests/test_security.py`, `tests/test_guardrails.py`, `tests/test_observability.py`).
+- **Langfuse Observability (`app/observability/langfuse.py`)**:
+  - Every RAG query creates exactly **one trace** with ordered nested spans for each pipeline stage.
+  - **Span stages tracked**: Input Guard, Retrieval, Reranking, Context Building, Generation, Grounding & Citation Validation, Output Guard.
+  - **Retrieval span**: captures `chunk_id`, `document_id`, `vendor`, `page`, `section`, `rank`, `similarity_score`, `dense_score`, `lexical_score` for every candidate.
+  - **Reranking span**: captures `initial_rank → final_rank`, `rank_delta` (promoted/demoted), `retrieval_score`, `rerank_score`.
+  - **Context span**: records exact chunk IDs sent to the LLM, `total_characters`, `estimated_tokens`, `blocked_chunks_count`.
+  - **Generation span**: records `model`, `temperature`, `input_tokens`, `output_tokens`, `total_tokens`, `latency_ms`, full answer text.
+  - **Grounding span**: records `grounding_status` (`supported` / `insufficient_evidence` / `unverified`), `citation_validity`, `cited_chunk_ids`, `invalid_citations`.
+  - **Output Guard span**: records `passed`, `flags`, `reasons`, final guarded answer.
+  - Graceful fallback when Langfuse is unconfigured: traces stored in local in-memory `deque(maxlen=50)`.
+  - Toggle with `LANGFUSE_ENABLED=true/false` in `.env`. RAG behavior unchanged when disabled.
+- **Streamlit Evals + Obs Page (`ui/main.py`)**:
+  - Shows recent RAG traces with status, latency, and query.
+  - Selectable trace detail view with 7-tab stage inspector (Input Guard → Output Guard).
+  - Tables showing Top-K retrieval candidates with scores and Reranking before/after transitions.
+  - "View in Langfuse" link when cloud credentials are configured.
+  - "Run Sample Traced Query" button to bootstrap traces in an empty session.
 - **CLI & Streamlit Interfaces**: `app/main.py` entrypoint and interactive Streamlit dashboard (`app_ui.py`).
 
 ---

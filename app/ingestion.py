@@ -84,6 +84,9 @@ def validate_file(file_path: Path | str) -> Path:
     if path.stat().st_size == 0:
         raise EmptyFileError(f"File is empty: {path}")
 
+    from app.security.files import validate_file_security_limits
+    validate_file_security_limits(path)
+
     try:
         with path.open("rb") as handle:
             handle.read(1)
